@@ -9,6 +9,8 @@
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <string>
+#include <vector>
 
 #include "rmi/packets.hpp"
 #include "rmi/struct.hpp"
@@ -140,6 +142,13 @@ public:
   virtual std::optional<CommunicationPacket> checkCommunicationPacket() = 0;
 
   virtual std::optional<UnknownPacket> checkUnknownPacket() = 0;
+
+  /// Removes and returns every received packet that no call has claimed (raw JSON), e.g. FRC_SystemFault
+  /// notifications or late replies to commands that timed out. Used for logging and resynchronisation.
+  virtual std::vector<std::string> takeUnhandledResponses()
+  {
+    return {};
+  }
 
   virtual std::optional<InstructionResponse> getLastInstructionResponse() = 0;
 
@@ -320,6 +329,8 @@ public:
 
   std::optional<UnknownPacket> checkUnknownPacket() override;
 
+  std::vector<std::string> takeUnhandledResponses() override;
+
   std::optional<InstructionResponse> getLastInstructionResponse() override;
 
   int32_t getRemainingBuffuerSize() override;
@@ -358,6 +369,9 @@ private:
   std::list<std::string> json_responses_;
   mutable std::mutex mutex_;
   mutable std::mutex motion_mutex_;
+  // Held from sending a command until its reply is received, so that concurrent callers (e.g. the status
+  // poller and a motion restart) never have two commands in flight or take each other's replies.
+  mutable std::recursive_mutex command_mutex_;
 
   const std::unique_ptr<PConnectionImpl> connection_impl_;
 

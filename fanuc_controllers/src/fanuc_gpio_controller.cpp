@@ -1010,6 +1010,29 @@ void FanucGPIOController::switchControlState(
     const std::shared_ptr<fanuc_msgs::srv::SwitchControlState::Request>& request,
     const std::shared_ptr<fanuc_msgs::srv::SwitchControlState::Response>& response)
 {
+  // Never let an exception escape a service callback: it terminates ros2_control_node (seen 2026-12-10).
+  try
+  {
+    switchControlStateImpl(request, response);
+  }
+  catch (const std::exception& e)
+  {
+    RCLCPP_ERROR(rclcpp::get_logger(kFRGPIOController), "switch_control_state(%d) failed: %s", request->status,
+                 e.what());
+    response->result = -1;
+  }
+  catch (...)
+  {
+    RCLCPP_ERROR(rclcpp::get_logger(kFRGPIOController), "switch_control_state(%d) failed: unknown exception",
+                 request->status);
+    response->result = -1;
+  }
+}
+
+void FanucGPIOController::switchControlStateImpl(
+    const std::shared_ptr<fanuc_msgs::srv::SwitchControlState::Request>& request,
+    const std::shared_ptr<fanuc_msgs::srv::SwitchControlState::Response>& response)
+{
   switch (request->status)
   {
     case fanuc_msgs::srv::SwitchControlState::Request::START:
@@ -1019,6 +1042,11 @@ void FanucGPIOController::switchControlState(
       {
         const bool result = getClientInstance()->startMotionControl();
         response->result = (result ? 0 : -1);
+        if (!result)
+        {
+          RCLCPP_ERROR(rclcpp::get_logger(kFRGPIOController),
+                       "switch_control_state START: motion control could not be started (reason logged above).");
+        }
       }
       else
       {

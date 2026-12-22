@@ -83,7 +83,11 @@ public:
 
   bool isStreaming();
 
+  /** Start RMI_MOVE. Never sends FRC_Reset: fails with a clear message when the servo is off (E-stop/alarm). */
   void startRMI();
+
+  /** As startRMI(); with reset_if_servo_off, first tries one FRC_Reset when the servo is off (alarm only). */
+  void startRMI(bool reset_if_servo_off);
 
   void abortRMI();
 
@@ -178,6 +182,21 @@ private:
   void readStateFromQueue();
 
   void streamMotionThread(const Eigen::VectorXd& joint_angles);
+
+  /** Log a message about RMI to stderr, tagged with the robot address. */
+  void logRMI(const std::string& message) const;
+
+  /** Log (and drop) RMI packets nobody claimed: FRC_SystemFault notifications and late replies. */
+  void logUnhandledRMIPackets(const std::string& context);
+
+  /** Run an RMI command, retrying while the controller answers "Wait for Command Done"; errors are logged. */
+  template <typename F>
+  auto runRMICommand(const std::string& name, F&& command) -> decltype(command());
+
+  rmi::StatusRequestPacket::Response getRMIStatusLogged(const std::string& context);
+
+  /** The controller's active alarm code (e.g. "SYST-374"), or "" if none / unavailable. */
+  std::string getActiveAlarmCode();
 
   /** Grab the limits from the robot.*/
   void fetchRobotLimits();

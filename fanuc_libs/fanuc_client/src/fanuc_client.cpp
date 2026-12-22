@@ -10,6 +10,7 @@
 #include <cstdint>
 #include <iostream>
 #include <mutex>
+#include <sstream>
 #include <utility>
 
 #include "fanuc_client/gpio_buffer.hpp"
@@ -463,59 +464,254 @@ bool FanucClient::getLimits(const double v_peak, const double payload, std::vect
   return true;
 }
 
-void FanucClient::startRMI()
+namespace
+{
+// Commands that may legitimately take a while on the controller (reset clears alarms, initialize starts RMI_MOVE).
+constexpr double kRMICommandTimeout = 5.0;
+// How long to keep retrying a command that the controller rejects because it is still busy with another one.
+constexpr auto kRMIBusyRetryWindow = std::chrono::seconds(5);
+constexpr auto kRMIBusyRetryDelay = std::chrono::milliseconds(250);
+
+bool IsBusyError(const std::string& message)
+{
+  return message.find("Wait for Command Done") != std::string::npos;
+}
+
+std::string DescribeRMIStatus(const rmi::StatusRequestPacket::Response& status)
+{
+  std::stringstream ss;
+  ss << "ErrorID=" << status.ErrorID << " ServoReady=" << static_cast<int>(status.ServoReady)
+     << " TPMode=" << static_cast<int>(status.TPMode) << " RMIMotionStatus=" << static_cast<int>(status.RMIMotionStatus)
+     << " ProgramStatus=" << static_cast<int>(status.ProgramStatus)
+     << " SingleStepMode=" << static_cast<int>(status.SingleStepMode) << " NextSequenceID=" << status.NextSequenceID
+     << " Override=" << static_cast<int>(status.Override);
+  return ss.str();
+}
+}  // namespace
+
+void FanucClient::logRMI(const std::string& message) const
+{
+  std::cerr << "[fanuc_client " << robot_ip_ << "] " << message << std::endl;
+}
+
+void FanucClient::logUnhandledRMIPackets(const std::string& context)
+{
+  for (const auto& packet : rmi_connection_->takeUnhandledResponses())
+  {
+    if (packet.find("FRC_SystemFault") != std::string::npos)
+    {
+      logRMI(context + ": controller reported a SYSTEM FAULT (RMI was stopped by an alarm/E-stop): " + packet);
+    }
+    else
+    {
+      logRMI(context + ": discarding unclaimed RMI packet (late reply or notification): " + packet);
+    }
+  }
+}
+
+template <typename F>
+auto FanucClient::runRMICommand(const std::string& name, F&& command) -> decltype(command())
+{
+  const auto start = std::chrono::steady_clock::now();
+  for (int attempt = 1;; ++attempt)
+  {
+    try
+    {
+      auto response = command();
+      if (attempt > 1)
+      {
+        logRMI(name + ": succeeded on attempt " + std::to_string(attempt));
+      }
+      return response;
+    }
+    catch (const std::runtime_error& e)
+    {
+      const std::string message = e.what();
+      const bool retry = IsBusyError(message) && std::chrono::steady_clock::now() - start < kRMIBusyRetryWindow;
+      logRMI(name + ": attempt " + std::to_string(attempt) + " failed: " + message +
+             (retry ? " -> controller busy, retrying" : ""));
+      if (!retry)
+      {
+        throw std::runtime_error(name + " failed (attempt " + std::to_string(attempt) + "): " + message);
+      }
+      std::this_thread::sleep_for(kRMIBusyRetryDelay);
+    }
+  }
+}
+
+std::string FanucClient::getActiveAlarmCode()
 {
   try
   {
-    const auto rmi_status = rmi_connection_->getStatus(std::nullopt);
-    switch (rmi_status.ProgramStatus)
-    {
-      case 0:  // In Running
-        if (rmi_running_)
-        {  // RMI_MOVE.TP is already running.
-          return;
-        }
-        // The status can be 0 before first FRC_INITIALIZE.
-        // Continue to initialization.
-        break;
-      case 1:  // In Canceled
-      case 2:  // In Hold
-        // Abort and continue to initialization.
-        rmi_connection_->abort(std::nullopt);
-        break;
-      default:
-        throw std::runtime_error("RMI's ProgramStatus value is strange: " + std::to_string(rmi_status.ProgramStatus));
-        return;
-        break;
-    }
+    const auto ext = rmi_connection_->getExtendedStatus(kRMICommandTimeout);
+    return ext.ErrorCode.value_or("");
   }
   catch (const std::runtime_error& e)
   {
-    throw std::runtime_error("Failed to get RMI status");
-    return;
+    logRMI(std::string("could not read the active alarm (FRC_GetExtStatus): ") + e.what());
+    return "";
   }
+}
+
+namespace
+{
+// Alarms that FRC_Reset cannot clear: the controller then stalls every RMI command for ~8 s before answering
+// "Cannot Reset Controller", so the reset is skipped and the operator is told what to do instead.
+std::string OperatorActionForAlarm(const std::string& alarm)
+{
+  if (alarm.rfind("SYST-374", 0) == 0)
+  {
+    return "the payload has not been confirmed. Confirm the payload on the teach pendant (payload confirmation "
+           "dialog), then restart motion.";
+  }
+  return "";
+}
+
+std::string ServoOffMessage(const std::string& alarm, const std::string& status_text)
+{
+  const std::string action = OperatorActionForAlarm(alarm);
+  std::string message = "Robot is not ready for motion: the servo is off";
+  if (!alarm.empty())
+  {
+    message += " (active alarm " + alarm + ")";
+  }
+  message += ". ";
+  message += action.empty() ? std::string("Release the E-stop / clear the alarm on the teach pendant, then restart "
+                                          "motion.") :
+                              "Cause: " + action;
+  return message + " RMI status: " + status_text;
+}
+}  // namespace
+
+rmi::StatusRequestPacket::Response FanucClient::getRMIStatusLogged(const std::string& context)
+{
+  const auto status = runRMICommand("FRC_GetStatus", [this] { return rmi_connection_->getStatus(kRMICommandTimeout); });
+  logRMI(context + ": RMI status: " + DescribeRMIStatus(status));
+  return status;
+}
+
+void FanucClient::startRMI()
+{
+  startRMI(false);
+}
+
+void FanucClient::startRMI(const bool reset_if_servo_off)
+{
+  logUnhandledRMIPackets("startRMI");
+
+  rmi::StatusRequestPacket::Response status;
+  try
+  {
+    status = getRMIStatusLogged("startRMI (before)");
+  }
+  catch (const std::runtime_error& e)
+  {
+    throw std::runtime_error(std::string("Failed to get RMI status: ") + e.what());
+  }
+
+  if (status.ProgramStatus == 0 && rmi_running_)
+  {
+    return;  // RMI_MOVE.TP is already running and was started by us.
+  }
+  if (status.ProgramStatus > 2)
+  {
+    throw std::runtime_error("RMI's ProgramStatus value is strange: " + DescribeRMIStatus(status));
+  }
+  if (status.TPMode != 0)
+  {
+    throw std::runtime_error("Cannot start RMI: the teach pendant is enabled. Disable the teach pendant. RMI status: " +
+                             DescribeRMIStatus(status));
+  }
+
+  rmi_running_ = false;
+
+  // The servo is not ready while an E-stop is pressed or an alarm is active. Try one reset (clears alarms whose
+  // cause has gone, e.g. after an E-stop was released); if the servo is still not ready, stop here. Sending
+  // abort/initialize to a controller that cannot run RMI_MOVE leaves it in a state that only a power cycle clears.
+  // While E-stopped the controller does not answer FRC_Reset for ~8 s (then "Cannot Reset Controller", RMIT-012)
+  // and rejects every other command meanwhile, so only reset when asked to (restart after the E-stop check).
+  const std::string alarm = status.ServoReady == 0 ? getActiveAlarmCode() : std::string();
+  if (status.ServoReady == 0 && (!reset_if_servo_off || !OperatorActionForAlarm(alarm).empty()))
+  {
+    throw std::runtime_error(ServoOffMessage(alarm, DescribeRMIStatus(status)));
+  }
+  if (status.ServoReady == 0)
+  {
+    logRMI("startRMI: servo not ready (alarm active?); sending FRC_Reset");
+    try
+    {
+      runRMICommand("FRC_Reset", [this] { return rmi_connection_->reset(kRMICommandTimeout); });
+    }
+    catch (const std::runtime_error& e)
+    {
+      logRMI(std::string("startRMI: ") + e.what());
+    }
+    status = getRMIStatusLogged("startRMI (after reset)");
+    if (status.ServoReady == 0)
+    {
+      throw std::runtime_error(ServoOffMessage(getActiveAlarmCode(), DescribeRMIStatus(status)));
+    }
+  }
+
+  // RMI_MOVE left over from before (canceled by a fault, held, or started by a previous session): abort it first.
+  if (status.ProgramStatus == 1 || status.ProgramStatus == 2 || status.RMIMotionStatus != 0)
+  {
+    try
+    {
+      runRMICommand("FRC_Abort", [this] { return rmi_connection_->abort(kRMICommandTimeout); });
+    }
+    catch (const std::runtime_error& e)
+    {
+      // Abort is rejected when RMI_MOVE is not running; initialize below is the authority.
+      logRMI(std::string("startRMI: ") + e.what() + " (continuing)");
+    }
+  }
+
+  auto reset_and_initialize = [this] {
+    runRMICommand("FRC_Reset", [this] { return rmi_connection_->reset(kRMICommandTimeout); });
+    runRMICommand("FRC_Initialize", [this] {
+      return rmi_connection_->initializeRemoteMotion(kRMICommandTimeout,  // timeout
+                                                     1,                   // groupmask
+                                                     std::nullopt,        // rtsa
+                                                     std::nullopt         // pltzmode
+      );
+    });
+  };
 
   try
   {
-    rmi_connection_->reset(std::nullopt);
-    rmi_connection_->initializeRemoteMotion(std::nullopt,  // timeout
-                                            1,             // groupmask
-                                            std::nullopt,  // rtsa
-                                            std::nullopt   // pltzmode
-    );
+    reset_and_initialize();
   }
-  catch (const std::runtime_error&)
+  catch (const std::runtime_error& first_error)
   {
-    std::cout << "Need to reset and abort" << std::endl;
-    rmi_connection_->abort(std::nullopt);
-    rmi_connection_->reset(std::nullopt);
-    rmi_connection_->getStatus(std::nullopt);
-    rmi_connection_->initializeRemoteMotion(std::nullopt,  // timeout
-                                            1,             // groupmask
-                                            std::nullopt,  // rtsa
-                                            std::nullopt   // pltzmode
-    );
+    logRMI(std::string("startRMI: first initialization failed: ") + first_error.what());
+    logUnhandledRMIPackets("startRMI (after failed initialize)");
+    try
+    {
+      const auto retry_status = getRMIStatusLogged("startRMI (before retry)");
+      if (retry_status.RMIMotionStatus != 0 || retry_status.ProgramStatus == 1 || retry_status.ProgramStatus == 2)
+      {
+        runRMICommand("FRC_Abort", [this] { return rmi_connection_->abort(kRMICommandTimeout); });
+      }
+      reset_and_initialize();
+    }
+    catch (const std::runtime_error& second_error)
+    {
+      logUnhandledRMIPackets("startRMI (after failed retry)");
+      std::string status_text = "unavailable";
+      try
+      {
+        status_text = DescribeRMIStatus(rmi_connection_->getStatus(kRMICommandTimeout));
+      }
+      catch (const std::runtime_error& e)
+      {
+        status_text = std::string("unavailable (") + e.what() + ")";
+      }
+      throw std::runtime_error(std::string("Failed to start RMI. First attempt: ") + first_error.what() +
+                               " | Retry: " + second_error.what() + " | RMI status now: " + status_text);
+    }
   }
+  logRMI("startRMI: RMI initialized");
   rmi_running_ = true;
 }
 
@@ -523,12 +719,11 @@ void FanucClient::abortRMI()
 {
   try
   {
-    rmi_connection_->abort(std::nullopt);
+    runRMICommand("FRC_Abort", [this] { return rmi_connection_->abort(kRMICommandTimeout); });
   }
   catch (const std::runtime_error& e)
   {
-    throw std::runtime_error("Failed to abort RMI");
-    return;
+    throw std::runtime_error(std::string("Failed to abort RMI: ") + e.what());
   }
 }
 
@@ -536,7 +731,17 @@ bool FanucClient::startMotionControl()
 {
   try
   {
-    startRMI();
+    readStateFromQueue();
+    logRMI(std::string("startMotionControl: robot status: e_stopped=") + (robot_status_.e_stopped ? "1" : "0") +
+           " in_error=" + (robot_status_.in_error ? "1" : "0") +
+           " motion_possible=" + (robot_status_.motion_possible ? "1" : "0") + " in_motion=" + (in_motion_ ? "1" : "0"));
+    if (is_streaming_ && robot_status_.e_stopped)
+    {
+      // Do not touch RMI while E-stopped: nothing can start and the commands only leave RMI in a bad state.
+      throw std::runtime_error("The robot is E-stopped. Release the E-stop, then restart motion.");
+    }
+
+    startRMI(true);
     readStateFromQueue();
     if (!robot_status_.motion_possible)  // IBGN start is not running yet.
     {
@@ -563,7 +768,20 @@ bool FanucClient::startMotionControl()
       {
         if (std::chrono::steady_clock::now() - motion_pre_loop_time > std::chrono::seconds(1))
         {
-          throw std::runtime_error("Stream Motion is not ready in 1 second.");
+          logUnhandledRMIPackets("startMotionControl");
+          std::string status_text;
+          try
+          {
+            status_text = DescribeRMIStatus(rmi_connection_->getStatus(kRMICommandTimeout));
+          }
+          catch (const std::runtime_error& e)
+          {
+            status_text = std::string("unavailable (") + e.what() + ")";
+          }
+          throw std::runtime_error(std::string("Stream Motion is not ready in 1 second (STREAM_MOTN did not start). "
+                                               "e_stopped=") +
+                                   (robot_status_.e_stopped ? "1" : "0") + " in_error=" +
+                                   (robot_status_.in_error ? "1" : "0") + " RMI status: " + status_text);
         }
         std::this_thread::sleep_for(std::chrono::milliseconds(10));
         readStateFromQueue();
@@ -574,13 +792,18 @@ bool FanucClient::startMotionControl()
         }
       }
     }
+    else
+    {
+      do_motn_ctrl_ = true;
+    }
   }
-  catch (const std::runtime_error& e)
+  catch (const std::exception& e)
   {
-    std::cerr << "Failed to start motion control: " << e.what() << std::endl;
+    std::cerr << "[fanuc_client " << robot_ip_ << "] Failed to start motion control: " << e.what() << std::endl;
     return false;
   }
 
+  logRMI("startMotionControl: motion control started");
   return true;
 }
 
@@ -607,7 +830,16 @@ void FanucClient::stopMotionControl()
     std::this_thread::sleep_for(std::chrono::milliseconds(10));
   }
 
-  rmi_connection_->abort(std::nullopt);
+  try
+  {
+    runRMICommand("FRC_Abort", [this] { return rmi_connection_->abort(kRMICommandTimeout); });
+  }
+  catch (const std::runtime_error& e)
+  {
+    // Expected when RMI_MOVE is not running (e.g. after a fault); not a reason to fail the stop.
+    logRMI(std::string("stopMotionControl: ") + e.what() + " (ignored)");
+  }
+  rmi_running_ = false;
 }
 
 // Throws if it fails to start real-time communication
@@ -626,8 +858,18 @@ void FanucClient::startRealtimeStream(std::shared_ptr<GPIOBuffer> gpio_buffer)
 
   if (do_motn_ctrl_)
   {
-    startRMI();
-    rmi_connection_->programCallNonBlocking("STREAM_MOTN");
+    try
+    {
+      startRMI();
+      rmi_connection_->programCallNonBlocking("STREAM_MOTN");
+    }
+    catch (const std::runtime_error& e)
+    {
+      logRMI(std::string("startRealtimeStream: cannot start motion control now: ") + e.what() +
+             " -> streaming robot state WITHOUT motion control; restart motion (switch_control_state START) once "
+             "the robot is ready.");
+      do_motn_ctrl_ = false;
+    }
   }
 
   // Wait for the stream connection to be ready
@@ -652,7 +894,15 @@ void FanucClient::startRealtimeStream(std::shared_ptr<GPIOBuffer> gpio_buffer)
     {
       if (got_status)
       {
-        throw std::runtime_error(kStatusStatusNotReadyMessage);
+        // STREAM_MOTN did not become ready (e.g. the robot faulted meanwhile). Keep streaming the robot state and
+        // let motion be restarted later instead of failing the whole hardware activation.
+        logRMI(std::string(kStatusStatusNotReadyMessage) + " robot_status=0x" + [&] {
+          std::stringstream ss;
+          ss << std::hex << static_cast<int>(status.robot_status) << " status=0x" << static_cast<int>(status.status);
+          return ss.str();
+        }() + " -> streaming WITHOUT motion control; restart motion once the robot is ready.");
+        do_motn_ctrl_ = false;
+        break;
       }
       else
       {

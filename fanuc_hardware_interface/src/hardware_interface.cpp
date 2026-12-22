@@ -383,7 +383,17 @@ FanucHardwareInterface::on_configure(const rclcpp_lifecycle::State& /*previous_s
       fanuc_client_->setForceSensorType(force_sensor_type_);
       if (initial_motion_control)
       {
-        fanuc_client_->startRMI();
+        try
+        {
+          fanuc_client_->startRMI();
+        }
+        catch (const std::runtime_error& e)
+        {
+          // E.g. the robot is E-stopped. The connection itself is fine: carry on without motion control; it is
+          // started on activation or by restarting motion once the robot is ready.
+          RCLCPP_WARN(rclcpp::get_logger(kFRHWInterface),
+                      "Could not start RMI now (%s). Continuing; motion control will be started later.", e.what());
+        }
       }
       fanuc_client_->setPayloadSchedule(payload_schedule_);
       fanuc_client_->validateGPIOBuffer(gpio_buffer_);
@@ -394,7 +404,7 @@ FanucHardwareInterface::on_configure(const rclcpp_lifecycle::State& /*previous_s
     }
     catch (std::runtime_error& e)
     {
-      RCLCPP_WARN(rclcpp::get_logger(kFRHWInterface), "%s", e.what());
+      RCLCPP_WARN(rclcpp::get_logger(kFRHWInterface), "Connection attempt %d failed: %s", i, e.what());
       rclcpp::sleep_for(std::chrono::milliseconds(3000));
     }
   }
@@ -407,7 +417,21 @@ hardware_interface::CallbackReturn FanucHardwareInterface::on_activate(const rcl
 {
   RCLCPP_INFO_STREAM(rclcpp::get_logger(kFRHWInterface), "activating hardware interface");
 
-  fanuc_client_->startRealtimeStream(gpio_buffer_);
+  try
+  {
+    fanuc_client_->startRealtimeStream(gpio_buffer_);
+  }
+  catch (const std::exception& e)
+  {
+    RCLCPP_ERROR(rclcpp::get_logger(kFRHWInterface), "Failed to start the real-time stream: %s", e.what());
+    return CallbackReturn::ERROR;
+  }
+  if (!fanuc_client_->getDoMotnCtrl())
+  {
+    RCLCPP_WARN(rclcpp::get_logger(kFRHWInterface),
+                "Streaming the robot state without motion control (robot not ready, see the messages above). "
+                "Restart motion once the robot is ready.");
+  }
   joint_targets_degrees_ = fanuc_client_->readJointAngles();
   joint_targets_.array() = M_PI / 180.0 * joint_targets_degrees_.array();
 
@@ -420,7 +444,14 @@ hardware_interface::CallbackReturn FanucHardwareInterface::on_deactivate(const r
 {
   RCLCPP_INFO_STREAM(rclcpp::get_logger(kFRHWInterface), "deactivating stream motion");
   hw_active_.store(false);
-  fanuc_client_->stopRealtimeStream();
+  try
+  {
+    fanuc_client_->stopRealtimeStream();
+  }
+  catch (const std::exception& e)
+  {
+    RCLCPP_ERROR(rclcpp::get_logger(kFRHWInterface), "Error while stopping the real-time stream: %s", e.what());
+  }
   return CallbackReturn::SUCCESS;
 }
 
@@ -592,7 +623,8 @@ FanucHardwareInterface::prepare_command_mode_switch(const std::vector<std::strin
       }
       catch (const std::runtime_error& e)
       {
-        // just continue.
+        RCLCPP_WARN(rclcpp::get_logger(kFRHWInterface), "stopMotionControl during mode switch failed: %s (continuing)",
+                    e.what());
       }
       fanuc_client_->setDoMotnCtrl(motion_control);  // restore motion_control after stopMotionControl;
     }
@@ -603,9 +635,11 @@ FanucHardwareInterface::prepare_command_mode_switch(const std::vector<std::strin
   {
     if (motion_command_type_ != MotionCommandType::InitialState)
     {
-      if (fanuc_client_->getDoMotnCtrl())
+      if (fanuc_client_->getDoMotnCtrl() && !fanuc_client_->startMotionControl())
       {
-        fanuc_client_->startMotionControl();
+        RCLCPP_ERROR(rclcpp::get_logger(kFRHWInterface),
+                     "startMotionControl during mode switch failed (see the message above); restart motion once the "
+                     "robot is ready.");
       }
     }
   }

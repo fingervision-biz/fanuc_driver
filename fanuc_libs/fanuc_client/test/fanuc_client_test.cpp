@@ -93,9 +93,25 @@ private:
   std::atomic<bool>& stream_connected_;
 };
 
+rmi::StatusRequestPacket::Response MakeRMIStatus(uint8_t servo_ready, uint8_t program_status)
+{
+  rmi::StatusRequestPacket::Response status{};
+  status.ErrorID = 0;
+  status.ServoReady = servo_ready;
+  status.TPMode = 0;
+  status.RMIMotionStatus = 0;
+  status.ProgramStatus = program_status;
+  return status;
+}
+
 class MockRMIConnection : public rmi::RMIConnectionInterface
 {
 public:
+  MockRMIConnection()
+  {
+    // A healthy, idle controller: servo ready, teach pendant disabled, RMI_MOVE not running.
+    ON_CALL(*this, getStatus).WillByDefault(testing::Return(MakeRMIStatus(1, 1)));
+  }
   ~MockRMIConnection() override = default;
 
   MOCK_METHOD(rmi::ConnectROS2Packet::Response, connect, (std::optional<double> timeout), (override));
@@ -311,4 +327,97 @@ TEST(RMISington, OnlyOneInstanceCreated)
   auto rmi_connection_inst3 = fanuc_client::RMISingleton::getRMIInstance();
   EXPECT_NE(rmi_connection_inst2.get(), rmi_connection_inst3.get());
   EXPECT_EQ(rmi_connection_inst3.get(), new_rmi_inst_ptr);
+}
+
+TEST(FanucClientTest, ServoNotReadyStreamsWithoutMotionControl)
+{
+  std::atomic<bool> stream_connected = false;
+  auto stream_motion_interface = std::make_unique<NiceMockStreamMotionConnection>(stream_connected);
+  auto rmi_interface = std::make_unique<NiceMockRMIConnection>();
+  auto* rmi = rmi_interface.get();
+  // E-stopped robot: the servo stays off even after a reset.
+  ON_CALL(*rmi, getStatus).WillByDefault(testing::Return(MakeRMIStatus(0, 1)));
+  EXPECT_CALL(*rmi, initializeRemoteMotion(testing::_, testing::_, testing::_, testing::_)).Times(0);
+  EXPECT_CALL(*rmi, abort).Times(testing::AnyNumber());
+  EXPECT_CALL(*rmi, reset).Times(1);  // only by the explicit restart (startMotionControl), never at start-up
+  fanuc_client::FanucClient fanuc_client("127.0.0.1", 60015, 16001, std::move(stream_motion_interface),
+                                         std::move(rmi_interface), "UTF-8");
+
+  EXPECT_THROW(fanuc_client.startRMI(), std::runtime_error);
+  EXPECT_NO_THROW(fanuc_client.startRealtimeStream());
+  EXPECT_TRUE(fanuc_client.isStreaming());
+  EXPECT_FALSE(fanuc_client.getDoMotnCtrl());
+  EXPECT_FALSE(fanuc_client.startMotionControl());
+  fanuc_client.stopRealtimeStream();
+}
+
+TEST(FanucClientTest, StartRMIRetriesWhileControllerIsBusy)
+{
+  std::atomic<bool> stream_connected = false;
+  auto stream_motion_interface = std::make_unique<NiceMockStreamMotionConnection>(stream_connected);
+  auto rmi_interface = std::make_unique<NiceMockRMIConnection>();
+  auto* rmi = rmi_interface.get();
+  fanuc_client::FanucClient fanuc_client("127.0.0.1", 60015, 16001, std::move(stream_motion_interface),
+                                         std::move(rmi_interface), "UTF-8");
+
+  // RMI_MOVE was canceled by a fault, and the controller is still busy with another command at first.
+  EXPECT_CALL(*rmi, abort)
+      .WillOnce(testing::Throw(std::runtime_error("Failed to abort. Error: Wait for Command Done.")))
+      .WillOnce(testing::Throw(std::runtime_error("Failed to abort. Error: Wait for Command Done.")))
+      .WillRepeatedly(testing::Return(rmi::AbortPacket::Response{}));  // 3rd try, then the destructor's abort
+  EXPECT_CALL(*rmi, initializeRemoteMotion(testing::_, testing::_, testing::_, testing::_))
+      .WillOnce(testing::Return(rmi::InitializePacket::Response{}));
+  EXPECT_NO_THROW(fanuc_client.startRMI());
+}
+
+TEST(FanucClientTest, StartRMIReportsBothFailures)
+{
+  std::atomic<bool> stream_connected = false;
+  auto stream_motion_interface = std::make_unique<NiceMockStreamMotionConnection>(stream_connected);
+  auto rmi_interface = std::make_unique<NiceMockRMIConnection>();
+  auto* rmi = rmi_interface.get();
+  fanuc_client::FanucClient fanuc_client("127.0.0.1", 60015, 16001, std::move(stream_motion_interface),
+                                         std::move(rmi_interface), "UTF-8");
+
+  EXPECT_CALL(*rmi, initializeRemoteMotion(testing::_, testing::_, testing::_, testing::_))
+      .WillRepeatedly(testing::Throw(std::runtime_error("Failed to initialize. Error: RMI is Not Running.")));
+  try
+  {
+    fanuc_client.startRMI();
+    FAIL() << "startRMI should throw";
+  }
+  catch (const std::runtime_error& e)
+  {
+    const std::string message = e.what();
+    EXPECT_NE(message.find("First attempt"), std::string::npos) << message;
+    EXPECT_NE(message.find("RMI is Not Running"), std::string::npos) << message;
+    EXPECT_NE(message.find("RMI status now"), std::string::npos) << message;
+  }
+}
+
+TEST(FanucClientTest, PayloadNotConfirmedIsRefusedWithoutReset)
+{
+  std::atomic<bool> stream_connected = false;
+  auto stream_motion_interface = std::make_unique<NiceMockStreamMotionConnection>(stream_connected);
+  auto rmi_interface = std::make_unique<NiceMockRMIConnection>();
+  auto* rmi = rmi_interface.get();
+  ON_CALL(*rmi, getStatus).WillByDefault(testing::Return(MakeRMIStatus(0, 2)));
+  rmi::GetExtendedStatusPacket::Response ext{};
+  ext.ErrorCode = "SYST-374";
+  ON_CALL(*rmi, getExtendedStatus).WillByDefault(testing::Return(ext));
+  EXPECT_CALL(*rmi, reset).Times(0);
+  EXPECT_CALL(*rmi, initializeRemoteMotion(testing::_, testing::_, testing::_, testing::_)).Times(0);
+  fanuc_client::FanucClient fanuc_client("127.0.0.1", 60015, 16001, std::move(stream_motion_interface),
+                                         std::move(rmi_interface), "UTF-8");
+  try
+  {
+    fanuc_client.startRMI(true);
+    FAIL() << "startRMI should throw";
+  }
+  catch (const std::runtime_error& e)
+  {
+    const std::string message = e.what();
+    EXPECT_NE(message.find("SYST-374"), std::string::npos) << message;
+    EXPECT_NE(message.find("payload"), std::string::npos) << message;
+  }
 }

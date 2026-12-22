@@ -89,7 +89,13 @@ std::string LookupErrorCode(const uint32_t error_code)
                                            });
       it != kErrorCodes.end())
   {
-    return std::string(it->second);
+    std::string text = std::string(it->second) + " (ErrorID " + std::to_string(error_code);
+    if (error_code >= 2556928 && error_code < 2556928 + 1000)
+    {
+      const unsigned rmit = error_code - 2556928;
+      text += ", RMIT-" + std::string(rmit < 100 ? "0" : "") + std::string(rmit < 10 ? "0" : "") + std::to_string(rmit);
+    }
+    return text + ")";
   }
   return "Unknown Error Code: " + std::to_string(error_code);
 }
@@ -346,18 +352,29 @@ std::optional<T> RMIConnection::checkForPacketInJSONResponses(std::list<std::str
 template <typename T>
 std::optional<T> RMIConnection::checkPushPacket()
 {
+  std::scoped_lock command_lock(command_mutex_);
   drainConnectionBuffer();
 
   std::optional<T> packet;
   auto it = json_responses_.begin();
   auto possible_packet = checkForPacketInJSONResponses<T>(it, json_responses_);
-  while (packet.has_value())
+  while (possible_packet.has_value())
   {
     packet = possible_packet;
     possible_packet = checkForPacketInJSONResponses<T>(it, json_responses_);
   }
 
   return packet;
+}
+
+std::vector<std::string> RMIConnection::takeUnhandledResponses()
+{
+  std::scoped_lock command_lock(command_mutex_);
+  drainConnectionBuffer();
+  std::scoped_lock lock(mutex_);
+  std::vector<std::string> taken(json_responses_.begin(), json_responses_.end());
+  json_responses_.clear();
+  return taken;
 }
 
 std::optional<SystemFaultPacket> RMIConnection::checkSystemFault()
@@ -447,6 +464,7 @@ int32_t RMIConnection::getSequenceNumber()
 
 ConnectROS2Packet::Response RMIConnection::connect(const std::optional<double> timeout)
 {
+  std::scoped_lock command_lock(command_mutex_);  // one outstanding command at a time
   connection_impl_->write(ConnectROS2Packet::Request());
   auto connect_response =
       getResponsePacket<ConnectROS2Packet::Response>(timeout, "Failed to connect to RMI server. ", std::nullopt);
@@ -457,6 +475,7 @@ ConnectROS2Packet::Response RMIConnection::connect(const std::optional<double> t
 
 DisconnectPacket::Response RMIConnection::disconnect(const std::optional<double> timeout)
 {
+  std::scoped_lock command_lock(command_mutex_);  // one outstanding command at a time
   connection_impl_->write(DisconnectPacket::Request());
   return getResponsePacket<DisconnectPacket::Response>(timeout, "Failed to disconnect from RMI server. ", std::nullopt);
 }
@@ -487,6 +506,7 @@ InitializePacket::Response RMIConnection::initializeRemoteMotion(const std::opti
     request.PLTZMODE = pltzmode;
     return request;
   }();
+  std::scoped_lock command_lock(command_mutex_);  // one outstanding command at a time
   connection_impl_->write(packet);
 
   return getResponsePacket<InitializePacket::Response>(timeout, "Failed to initialize RMI. ", std::nullopt);
@@ -505,6 +525,7 @@ ProgramCallPacket::Request RMIConnection::programCallNonBlocking(const std::stri
   addCallArguments(program_call_packet, params);
   std::scoped_lock lock(motion_mutex_);
   program_call_packet.SequenceID = getSequenceNumber();
+  std::scoped_lock command_lock(command_mutex_);  // one outstanding command at a time
   connection_impl_->write(program_call_packet, encoding_);
   return program_call_packet;
 }
@@ -527,6 +548,7 @@ SetSpeedOverridePacket::Response RMIConnection::setSpeedOverride(const int value
 {
   SetSpeedOverridePacket::Request set_speed_override_packet;
   set_speed_override_packet.Value = value;
+  std::scoped_lock command_lock(command_mutex_);  // one outstanding command at a time
   connection_impl_->write(set_speed_override_packet);
   return getResponsePacket<SetSpeedOverridePacket::Response>(timeout, "Failed to set the override speed. ",
                                                              std::nullopt);
@@ -534,6 +556,7 @@ SetSpeedOverridePacket::Response RMIConnection::setSpeedOverride(const int value
 
 StatusRequestPacket::Response RMIConnection::getStatus(const std::optional<double> timeout)
 {
+  std::scoped_lock command_lock(command_mutex_);  // one outstanding command at a time
   connection_impl_->write(StatusRequestPacket::Request());
   return getResponsePacket<StatusRequestPacket::Response>(timeout, "Failed to get status from RMI server. ",
                                                           std::nullopt);
@@ -541,24 +564,28 @@ StatusRequestPacket::Response RMIConnection::getStatus(const std::optional<doubl
 
 AbortPacket::Response RMIConnection::abort(const std::optional<double> timeout)
 {
+  std::scoped_lock command_lock(command_mutex_);  // one outstanding command at a time
   connection_impl_->write(AbortPacket::Request());
   return getResponsePacket<AbortPacket::Response>(timeout, "Failed to abort. ", std::nullopt);
 }
 
 PausePacket::Response RMIConnection::pause(const std::optional<double> timeout)
 {
+  std::scoped_lock command_lock(command_mutex_);  // one outstanding command at a time
   connection_impl_->write(PausePacket::Request());
   return getResponsePacket<PausePacket::Response>(timeout, "Failed to pause. ", std::nullopt);
 }
 
 ContinuePacket::Response RMIConnection::resume(const std::optional<double> timeout)
 {
+  std::scoped_lock command_lock(command_mutex_);  // one outstanding command at a time
   connection_impl_->write(ContinuePacket::Request());
   return getResponsePacket<ContinuePacket::Response>(timeout, "Failed to continue. ", std::nullopt);
 }
 
 ResetRobotPacket::Response RMIConnection::reset(const std::optional<double> timeout)
 {
+  std::scoped_lock command_lock(command_mutex_);  // one outstanding command at a time
   connection_impl_->write(ResetRobotPacket::Request());
   return getResponsePacket<ResetRobotPacket::Response>(timeout, "Failed to reset. ", std::nullopt);
 }
@@ -576,6 +603,7 @@ ReadErrorPacket::Response RMIConnection::readError(const std::optional<double> t
     request.Count = count;
     return request;
   }();
+  std::scoped_lock command_lock(command_mutex_);  // one outstanding command at a time
   connection_impl_->write(packet);
   return getResponsePacket<ReadErrorPacket::Response>(timeout, "Failed to read error. ", std::nullopt);
 }
@@ -669,6 +697,7 @@ RMIConnection::writePositionRegister(const int register_number, const std::strin
     write_position_register_packet.Configuration = configuration;
     write_position_register_packet.Position = position;
   }
+  std::scoped_lock command_lock(command_mutex_);  // one outstanding command at a time
   connection_impl_->write(write_position_register_packet);
   return getResponsePacket<WritePositionRegisterPacket::Response>(timeout, "Failed to write to position register. ",
                                                                   std::nullopt);
@@ -684,6 +713,7 @@ ReadPositionRegisterPacket::Response RMIConnection::readPositionRegister(const i
   }
   ReadPositionRegisterPacket::Request read_position_register_packet;
   read_position_register_packet.RegisterNumber = register_number;
+  std::scoped_lock command_lock(command_mutex_);  // one outstanding command at a time
   connection_impl_->write(read_position_register_packet);
   return getResponsePacket<ReadPositionRegisterPacket::Response>(timeout, "Failed to read from position register. ",
                                                                  std::nullopt);
@@ -699,6 +729,7 @@ ReadNumericRegisterPacket::Response RMIConnection::readNumericRegister(const int
   }
   ReadNumericRegisterPacket::Request read_numeric_register_packet;
   read_numeric_register_packet.RegisterNumber = register_number;
+  std::scoped_lock command_lock(command_mutex_);  // one outstanding command at a time
   connection_impl_->write(read_numeric_register_packet);
   return getResponsePacket<ReadNumericRegisterPacket::Response>(timeout, "Failed to read from numeric register. ",
                                                                 std::nullopt);
@@ -717,6 +748,7 @@ WriteNumericRegisterPacket::Response RMIConnection::writeNumericRegister(const i
   write_numeric_register_packet.RegisterNumber = register_number;
   write_numeric_register_packet.RegisterValue = value;
   write_numeric_register_packet.DataType = std::holds_alternative<float>(value) ? "float" : "integer";
+  std::scoped_lock command_lock(command_mutex_);  // one outstanding command at a time
   connection_impl_->write(write_numeric_register_packet);
   return getResponsePacket<WriteNumericRegisterPacket::Response>(timeout, "Failed to write to numeric register. ",
                                                                  std::nullopt);
@@ -727,6 +759,7 @@ ReadDigitalInputPortPacket::Response RMIConnection::readDigitalInputPort(const u
 {
   ReadDigitalInputPortPacket::Request read_digital_input_port_packet;
   read_digital_input_port_packet.PortNumber = port_number;
+  std::scoped_lock command_lock(command_mutex_);  // one outstanding command at a time
   connection_impl_->write(read_digital_input_port_packet);
   return getResponsePacket<ReadDigitalInputPortPacket::Response>(timeout, "Failed to read digital input port. ",
                                                                  std::nullopt);
@@ -739,6 +772,7 @@ WriteDigitalOutputPacket::Response RMIConnection::writeDigitalOutputPort(const u
   WriteDigitalOutputPacket::Request write_digital_output_packet;
   write_digital_output_packet.PortNumber = port_number;
   write_digital_output_packet.PortValue = port_value ? "ON" : "OFF";
+  std::scoped_lock command_lock(command_mutex_);  // one outstanding command at a time
   connection_impl_->write(write_digital_output_packet);
   return getResponsePacket<WriteDigitalOutputPacket::Response>(timeout, "Failed to write to digital output port. ",
                                                                std::nullopt);
@@ -750,6 +784,7 @@ ReadIOPortPacket::Response RMIConnection::readIOPort(const std::string& port_typ
   ReadIOPortPacket::Request read_io_port_packet;
   read_io_port_packet.PortNumber = port_number;
   read_io_port_packet.PortType = port_type;
+  std::scoped_lock command_lock(command_mutex_);  // one outstanding command at a time
   connection_impl_->write(read_io_port_packet);
   return getResponsePacket<ReadIOPortPacket::Response>(timeout, "Failed to read IO port. ", std::nullopt);
 }
@@ -762,6 +797,7 @@ WriteIOPortPacket::Response RMIConnection::writeIOPort(const int port_number, co
   write_io_port_packet.PortNumber = port_number;
   write_io_port_packet.PortType = port_type;
   write_io_port_packet.PortValue = port_value;
+  std::scoped_lock command_lock(command_mutex_);  // one outstanding command at a time
   connection_impl_->write(write_io_port_packet);
   return getResponsePacket<WriteIOPortPacket::Response>(timeout, "Failed to read IO port. ", std::nullopt);
 }
@@ -771,6 +807,7 @@ ReadVariablePacket::Response RMIConnection::readVariablePacket(const std::string
 {
   ReadVariablePacket::Request read_variable_packet;
   read_variable_packet.VariableName = variable_name;
+  std::scoped_lock command_lock(command_mutex_);  // one outstanding command at a time
   connection_impl_->write(read_variable_packet);
   return getResponsePacket<ReadVariablePacket::Response>(timeout, "Failed to read variable `" + variable_name + "`. ",
                                                          std::nullopt);
@@ -784,6 +821,7 @@ WriteVariablePacket::Response RMIConnection::writeVariablePacket(const std::stri
   write_variable_packet.VariableName = variable_name;
   write_variable_packet.VariableValue = value;
   write_variable_packet.VariableType = std::holds_alternative<float>(value) ? "float" : "integer";
+  std::scoped_lock command_lock(command_mutex_);  // one outstanding command at a time
   connection_impl_->write(write_variable_packet);
   return getResponsePacket<WriteVariablePacket::Response>(timeout, "Failed to write variable `" + variable_name + "`. ",
                                                           std::nullopt);
@@ -791,6 +829,7 @@ WriteVariablePacket::Response RMIConnection::writeVariablePacket(const std::stri
 
 GetExtendedStatusPacket::Response RMIConnection::getExtendedStatus(const std::optional<double> timeout)
 {
+  std::scoped_lock command_lock(command_mutex_);  // one outstanding command at a time
   connection_impl_->write(GetExtendedStatusPacket::Request());
   return getResponsePacket<GetExtendedStatusPacket::Response>(timeout, "Failed to get extended status. ", std::nullopt);
 }
@@ -801,6 +840,7 @@ SetPayloadPacket::Response RMIConnection::setPayloadSchedule(const uint8_t paylo
   SetPayloadPacket::Request set_payload_packet;
   set_payload_packet.ScheduleNumber = payload_schedule_number;
   std::scoped_lock lock(motion_mutex_);
+  std::scoped_lock command_lock(command_mutex_);  // one outstanding command at a time
   connection_impl_->write(set_payload_packet);
   return getResponsePacket<SetPayloadPacket::Response>(timeout, "Failed to set the payload schedule. ", std::nullopt);
 }
@@ -823,6 +863,7 @@ SetPayloadValuePacket::Response RMIConnection::setPayloadValue(const uint8_t pay
     set_payload_value_packet.IN_Z = in_z * 10000;  // unit conversion: kgm^2 -> kgcm^2 (rmi)
   }
   std::scoped_lock lock(motion_mutex_);
+  std::scoped_lock command_lock(command_mutex_);  // one outstanding command at a time
   connection_impl_->write(set_payload_value_packet);
   return getResponsePacket<SetPayloadValuePacket::Response>(timeout, "Failed to set the payload value. ", std::nullopt);
 }
@@ -842,6 +883,7 @@ SetPayloadCompPacket::Response RMIConnection::setPayloadComp(const uint8_t paylo
   set_payload_comp_packet.IN_Y = in_y * 10000;  // unit conversion: kgm^2 -> kgcm^2 (rmi)
   set_payload_comp_packet.IN_Z = in_z * 10000;  // unit conversion: kgm^2 -> kgcm^2 (rmi)
   std::scoped_lock lock(motion_mutex_);
+  std::scoped_lock command_lock(command_mutex_);  // one outstanding command at a time
   connection_impl_->write(set_payload_comp_packet);
   return getResponsePacket<SetPayloadCompPacket::Response>(timeout, "Failed to set the payload compensation. ",
                                                            std::nullopt);
@@ -852,6 +894,7 @@ ReadJointAnglesPacket::Response RMIConnection::readJointAngles(const std::option
 {
   ReadJointAnglesPacket::Request read_joint_angles_packet;
   read_joint_angles_packet.Group = group;
+  std::scoped_lock command_lock(command_mutex_);  // one outstanding command at a time
   connection_impl_->write(read_joint_angles_packet);
   return getResponsePacket<ReadJointAnglesPacket::Response>(timeout, "Failed to get joint angles. ", std::nullopt);
 }
@@ -861,6 +904,7 @@ GetCartesianPositionPacket::Response RMIConnection::getCartesianPosition(std::op
 {
   GetCartesianPositionPacket::Request packet;
   packet.Group = group;
+  std::scoped_lock command_lock(command_mutex_);  // one outstanding command at a time
   connection_impl_->write(packet);
   return getResponsePacket<GetCartesianPositionPacket::Response>(timeout, "Failed to get cartesian position. ",
                                                                  std::nullopt);
@@ -870,6 +914,7 @@ GetTCPSpeedPacket::Response RMIConnection::getTCPSpeed(std::optional<double> tim
 {
   GetTCPSpeedPacket::Request packet;
   packet.Group = group;
+  std::scoped_lock command_lock(command_mutex_);  // one outstanding command at a time
   connection_impl_->write(packet);
   return getResponsePacket<GetTCPSpeedPacket::Response>(timeout, "Failed to get TCP speed. ", std::nullopt);
 }
@@ -878,6 +923,7 @@ JointMotionJRepPacket::Response RMIConnection::sendJointMotion(JointMotionJRepPa
                                                                const std::optional<double> timeout)
 {
   joint_motion_request.SequenceID = getSequenceNumber();
+  std::scoped_lock command_lock(command_mutex_);  // one outstanding command at a time
   connection_impl_->write(joint_motion_request);
   return getResponsePacket<JointMotionJRepPacket::Response>(timeout, "Failed to send joint motion. ",
                                                             joint_motion_request.SequenceID);
@@ -1004,10 +1050,12 @@ typename T::Response RMIConnection::sendRMIPacket(typename T::Request& request_p
   {
     std::scoped_lock lock(motion_mutex_);
     request_packet.SequenceID = getSequenceNumber();
+    std::scoped_lock command_lock(command_mutex_);  // one outstanding command at a time
     connection_impl_->write(request_packet);
     return getResponsePacket<typename T::Response>(timeout, "Failed to send packet. ", request_packet.SequenceID);
   }
 
+  std::scoped_lock command_lock(command_mutex_);  // one outstanding command at a time
   connection_impl_->write(request_packet);
   return getResponsePacket<typename T::Response>(timeout, "Failed to send packet. ", std::nullopt);
 }
@@ -1019,10 +1067,12 @@ void RMIConnection::sendRMIPacketNonBlockingImpl(typename T::Request& request_pa
   {
     std::scoped_lock lock(motion_mutex_);
     request_packet.SequenceID = getSequenceNumber();
+    std::scoped_lock command_lock(command_mutex_);  // one outstanding command at a time
     connection_impl_->write(request_packet);
     return;
   }
 
+  std::scoped_lock command_lock(command_mutex_);  // one outstanding command at a time
   connection_impl_->write(request_packet);
   return;
 }

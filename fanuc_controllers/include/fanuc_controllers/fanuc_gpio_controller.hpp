@@ -84,6 +84,8 @@ private:
   void publishRobotStatusExt();
   void switchControlState(const std::shared_ptr<fanuc_msgs::srv::SwitchControlState::Request>& request,
                           const std::shared_ptr<fanuc_msgs::srv::SwitchControlState::Response>& response);
+  void switchControlStateImpl(const std::shared_ptr<fanuc_msgs::srv::SwitchControlState::Request>& request,
+                              const std::shared_ptr<fanuc_msgs::srv::SwitchControlState::Response>& response);
 
   std::string prefix_;
 
